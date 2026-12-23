@@ -385,6 +385,59 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ag[r][t] = au[r][t] = 0.0f;
     const int U = int(a.n_embd) / UNIT;
+    // The sum order of the reference tile (32 lanes a row; Q6_K: 16) on fewer lanes: each lane keeps one accumulator per
+    // reference lane it stands for, and the accumulators are added in lane_sum<REFL>'s order. Same bits, better balance:
+    // 80 units over 32 lanes leave 16 lanes with 3 units and 16 with 2, 8 lanes get 10 each.
+    constexpr int REFL = F == T_Q6_K ? 16 : 32, NA = REFL > LPR ? REFL / LPR : 1;
+    if (NA > 1 && NA <= 4 && NR == 1 && NE == 1) {
+        float pg[NA], pu[NA];
+        for (int k = 0; k < NA; ++k) pg[k] = pu[k] = 0.0f;
+        const int tok = etok[0];
+        for (int u = li; u < U; u += REFL)
+            for (int k = 0; k < NA; ++k) {
+                const int w = u + k * LPR;
+                if (w >= U) break;
+                if (F == T_IQ4_XS) {
+                    float gv, uv;
+                    moe_iq4xs_pair_dot(g0, u0, w, x + tok * int(a.n_embd), tab, gv, uv);
+                    pg[k] += gv;
+                    pu[k] += uv;
+                } else {
+                    float qg[UNIT], qu[UNIT], xs[UNIT], xsum[2];
+                    float4 cg, cu;
+                    Dec<F>::run(g0, w, qg, cg, tab);
+                    Dec<F>::run(u0, w, qu, cu, tab);
+                    X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), w, xs, xsum);
+                    pg[k] += unit_combine<UNIT>(qg, cg, xs, xsum);
+                    pu[k] += unit_combine<UNIT>(qu, cu, xs, xsum);
+                }
+            }
+        float gv, uv;
+        if (REFL == 32) {   // simd_sum: neighbours at distance 1, 2, 4, 8, 16
+            for (int k = 0; k < NA; ++k)
+                for (ushort o = 1; o < LPR; o <<= 1) {
+                    pg[k] += simd_shuffle_xor(pg[k], o);
+                    pu[k] += simd_shuffle_xor(pu[k], o);
+                }
+            for (int m = NA; m > 1; m >>= 1)
+                for (int k = 0; k < m / 2; ++k) {
+                    pg[k] = pg[2 * k] + pg[2 * k + 1];
+                    pu[k] = pu[2 * k] + pu[2 * k + 1];
+                }
+            gv = pg[0];
+            uv = pu[0];
+        } else {            // lane_sum<16>: 8, 4, 2, 1
+            for (int m = NA; m > 1; m >>= 1)
+                for (int k = 0; k < m / 2; ++k) {
+                    pg[k] += pg[k + m / 2];
+                    pu[k] += pu[k + m / 2];
+                }
+            gv = lane_sum<LPR>(pg[0]);
+            uv = lane_sum<LPR>(pu[0]);
+        }
+        if (li == 0) h[c * int(a.n_ff) + row0] = gv / (1.0f + exp(-gv)) * uv;
+        return;
+    }
     if (F == T_IQ4_XS && NE == 1 && NR == 1) {
         for (int u = li; u < U; u += LPR) {
             const int tok = etok[0];
