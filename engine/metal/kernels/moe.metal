@@ -416,8 +416,8 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
         }
     } else {
         for (int u = li; u < U; u += LPR) {
-            // Gate and up share one loop for every NE. A split loop for NE >= 2 slows the one-token case too on an M1 Max,
-            // although that case never runs it: all NE are compiled into the same moe_gu pipeline.
+            // Gate and up share one loop for every NE. A split loop for NE >= 2 slows the one-token case too on an M1 Max
+            // when all NE are compiled into one pipeline, although that case never runs it.
             float qg[NR][UNIT], qu[NR][UNIT];
             float4 cg[NR], cu[NR];
             for (int r = 0; r < NR; ++r) {
@@ -470,20 +470,9 @@ kernel void moe_gu(device const uchar* W [[buffer(0)]], device const float* x [[
     device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
     device const uchar* g0 = E + a.gate_off + (ulong)row0 * a.gu_row;
     device const uchar* u0 = E + a.up_off + (ulong)row0 * a.gu_row;
-    switch (ne) {
-        case 1: gu_body<F, LPR, NR, 1>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
-        case 2: gu_body<F, LPR, NR, 2>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
-        case 3: gu_body<F, LPR, NR, 3>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
-        case 4: gu_body<F, LPR, NR, 4>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
-        default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4) gu_body<F, LPR, NR, 4>(g0, u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
-                else if (m == 3) gu_body<F, LPR, NR, 3>(g0, u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
-                else if (m == 2) gu_body<F, LPR, NR, 2>(g0, u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
-                else gu_body<F, LPR, NR, 1>(g0, u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
-            }
-    }
+    // One entry at a time: the NE = 2..4 bodies raise the register count of the whole pipeline, which slows one-token
+    // windows on an M1 Max. A group of several entries decodes its weights once per entry.
+    for (int k = 0; k < ne; ++k) gu_body<F, LPR, NR, 1>(g0, u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
 }
 
 // ---- down ---------------------------------------------------------------------------------------------------------
@@ -544,20 +533,8 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const float* h 
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
     device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + (ulong)row0 * a.d_row;
-    switch (ne) {
-        case 1: dn_body<F, LPR, NR, 1>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-        case 2: dn_body<F, LPR, NR, 2>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-        case 3: dn_body<F, LPR, NR, 3>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-        case 4: dn_body<F, LPR, NR, 4>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-        default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4) dn_body<F, LPR, NR, 4>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 3) dn_body<F, LPR, NR, 3>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 2) dn_body<F, LPR, NR, 2>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                else dn_body<F, LPR, NR, 1>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-            }
-    }
+    // One entry at a time, as in moe_gu.
+    for (int k = 0; k < ne; ++k) dn_body<F, LPR, NR, 1>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
 }
 
 // ---- down experts in the K-quants (Q3_K / Q4_K / Q5_K / Q6_K) - the 256-wide block types a UD file carries at expert
@@ -651,20 +628,8 @@ kernel void moe_down_k(device const uchar* W [[buffer(0)]], device const float* 
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
     device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + (ulong)row0 * a.d_row;
-    switch (ne) {
-        case 1: dn_body_k<F, LPR, NR, 1>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 2: dn_body_k<F, LPR, NR, 2>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 3: dn_body_k<F, LPR, NR, 3>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 4: dn_body_k<F, LPR, NR, 4>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4) dn_body_k<F, LPR, NR, 4>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 3) dn_body_k<F, LPR, NR, 3>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 2) dn_body_k<F, LPR, NR, 2>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else dn_body_k<F, LPR, NR, 1>(d0, h, ye, plan, c + k, row0, li, a, tab);
-            }
-    }
+    // One entry at a time, as in moe_gu.
+    for (int k = 0; k < ne; ++k) dn_body_k<F, LPR, NR, 1>(d0, h, ye, plan, c + k, row0, li, a, tab);
 }
 
 kernel void moe_combine(device const float* ye [[buffer(0)]], device float* y [[buffer(1)]],
