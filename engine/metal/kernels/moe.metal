@@ -416,27 +416,21 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
         }
     } else {
         for (int u = li; u < U; u += LPR) {
-            // Gate then up sequentially so qg and qu never occupy registers at the same time (avoids register spill at NE >= 2)
-            {
-                float qg[NR][UNIT];
-                float4 cg[NR];
-                for (int r = 0; r < NR; ++r) Dec<F>::run(g0 + r * a.gu_row, u, qg[r], cg[r], tab);
-                for (int t = 0; t < NE; ++t) {
-                    const int tok = etok[t];
-                    float xs[UNIT], xsum[2];
-                    X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
-                    for (int r = 0; r < NR; ++r) ag[r][t] += unit_combine<UNIT>(qg[r], cg[r], xs, xsum);
-                }
+            // Gate and up share one loop for every NE. A split loop for NE >= 2 slows the one-token case too on an M1 Max,
+            // although that case never runs it: all NE are compiled into the same moe_gu pipeline.
+            float qg[NR][UNIT], qu[NR][UNIT];
+            float4 cg[NR], cu[NR];
+            for (int r = 0; r < NR; ++r) {
+                Dec<F>::run(g0 + r * a.gu_row, u, qg[r], cg[r], tab);
+                Dec<F>::run(u0 + r * a.gu_row, u, qu[r], cu[r], tab);
             }
-            {
-                float qu[NR][UNIT];
-                float4 cu[NR];
-                for (int r = 0; r < NR; ++r) Dec<F>::run(u0 + r * a.gu_row, u, qu[r], cu[r], tab);
-                for (int t = 0; t < NE; ++t) {
-                    const int tok = etok[t];
-                    float xs[UNIT], xsum[2];
-                    X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
-                    for (int r = 0; r < NR; ++r) au[r][t] += unit_combine<UNIT>(qu[r], cu[r], xs, xsum);
+            for (int t = 0; t < NE; ++t) {
+                const int tok = etok[t];
+                float xs[UNIT], xsum[2];
+                X<F>::load(x + tok * int(a.n_embd), xs16 + tok * int(a.n_embd / 16), u, xs, xsum);
+                for (int r = 0; r < NR; ++r) {
+                    ag[r][t] += unit_combine<UNIT>(qg[r], cg[r], xs, xsum);
+                    au[r][t] += unit_combine<UNIT>(qu[r], cu[r], xs, xsum);
                 }
             }
         }
