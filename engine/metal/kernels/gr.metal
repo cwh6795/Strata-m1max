@@ -956,6 +956,35 @@ kernel void gr_up_mma_q8(device const uchar* w_up [[buffer(0)]], device const fl
     }
 }
 
+// One token: the reference's order (a row's 32 products of a block first, then the scale, blocks in turn), without its seven
+// unused columns. The 4 lanes of a row take a block each and sum its 32 products the way the 8x8 multiply does; the block sums
+// are then added in block order in every lane.
+static inline float fq1_block(device const uint2* w, device const float* X) {
+    float a[4][8];
+    for (int p = 0; p < 4; ++p) {
+        const uint2 v = w[(p & 1) + ((p >> 1) << 3)];
+        const char4 c0 = as_type<char4>(v.x), c1 = as_type<char4>(v.y);
+        a[0][2 * p] = float(c0.x); a[0][2 * p + 1] = float(c0.y); a[1][2 * p] = float(c0.z); a[1][2 * p + 1] = float(c0.w);
+        a[2][2 * p] = float(c1.x); a[2][2 * p + 1] = float(c1.y); a[3][2 * p] = float(c1.z); a[3][2 * p + 1] = float(c1.w);
+    }
+    float c = 0.0f;
+    for (int m = 0; m < 4; ++m)
+        for (int k = 0; k < 8; ++k) c = fma(a[m][k], X[8 * m + k], c);
+    return c;
+}
+static inline float fq1_row(device const uint2* wp0, device const half* sp, device const float* x, uint b0, uint b1, ushort lane) {
+    const uint me = (uint(lane) & 1u) | ((uint(lane) >> 2) & 2u);   // this lane's place among the row's 4
+    float a0 = 0.0f;
+    for (uint b = b0; b < b1; b += 4u) {
+        const uint bb = b + me;
+        const float c = bb < b1 ? fq1_block(wp0 + bb * 32u, x + bb * 32u) : 0.0f;
+        const float c1 = simd_shuffle_xor(c, 1), c2 = simd_shuffle_xor(c, 8), c3 = simd_shuffle_xor(c1, 8);
+        const float v[4] = {c, c1, c2, c3};
+        for (uint p = 0; p < 4u; ++p) if (b + p < b1) a0 = fma(float(sp[(b + p) * 8u]), v[p ^ me], a0);
+    }
+    return a0;
+}
+
 // ---- Fragment-order uint2 + half zero-barrier FP32 HC down & up kernels (peak UMA BW for T = 1..64) ----------------
 kernel void gr_down_fq8(device const uint2* qw [[buffer(0)]], device const half* sc [[buffer(1)]],
                         device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
@@ -988,7 +1017,8 @@ kernel void gr_down_fq8(device const uint2* qw [[buffer(0)]], device const half*
 
     uint2 wcur = (b0 < b1) ? wp[b0 * 32u] : uint2(0u, 0u);
     half  dcur = (b0 < b1) ? sp[b0 * 8u]  : half(0.0h);
-    for (uint b = b0; b < b1; ++b) {
+    if (GR_NTOK == 1) a0 = fq1_row(wp - (lane & 9), sp, xp0, b0, b1, lane);
+    else for (uint b = b0; b < b1; ++b) {
         const bool more = b + 1u < b1;
         const uint2 wn = more ? wp[(b + 1u) * 32u] : uint2(0u, 0u);
         const half  dn = more ? sp[(b + 1u) * 8u]  : half(0.0h);
@@ -1085,7 +1115,8 @@ kernel void gr_up_fq8(device const uint2* qw [[buffer(0)]], device const half* s
         device const float* lp1 = lo + ulong(t0 + 8) * a.hc_lr;
         uint2 wcur = wp[0];
         half  dcur = sp[0];
-        for (uint b = 0; b < nb; ++b) {
+        if (GR_NTOK == 1) a0 = fq1_row(wp - (lane & 9), sp, lp0, 0u, nb, lane);
+        else for (uint b = 0; b < nb; ++b) {
             const bool more = b + 1u < nb;
             const uint2 wn = more ? wp[(b + 1u) * 32u] : uint2(0u, 0u);
             const half  dn = more ? sp[(b + 1u) * 8u]  : half(0.0h);
