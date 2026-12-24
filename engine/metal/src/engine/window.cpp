@@ -763,6 +763,12 @@ private:
     // prompts on the matrix units (prompt_chunk below)
     struct PromptGemm;
     PromptGemm* pg_ = nullptr;
+    // lab: STRATA_LAB_PROMPT_BIG=C: prompts of at least STRATA_LAB_PROMPT_BIG_MIN new tokens are read in chunks of C rows, shorter
+    // ones in the usual chunks. One set of MTLBuffers serves both: the small set is the head of each of the big set's buffers, and
+    // a short prompt borrows only the arena slots under those heads. (A second set over the same pages cost decode ~4 ms/token.)
+    PromptGemm *pg_small_ = nullptr, *pg_big_ = nullptr;
+    int64_t pg_big_min_ = 0;
+    bool prompt_gemm_make(int C, const PromptGemm* over, std::string& err);
     const int32_t* cut_ids_ = nullptr;    // the routed ids the handshake reads (a prompt chunk's; else ids_)
     const mtl::Buffer* mtp_src_ = nullptr;   // the rows the draft layer's prompt K/V read (a prompt chunk's; else R_)
     double pg_ms_ = 0;
@@ -772,7 +778,9 @@ public:
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
-    void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
+    void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold, prompt_heads()); }
+    const std::vector<std::pair<uint64_t, uint64_t>>* prompt_heads() const;
+    void prompt_pick(int64_t n) { if (pg_big_) pg_ = n >= pg_big_min_ ? pg_big_ : pg_small_; }
     bool stream_release() { return st_ ? st_->release() : resident_release(); }
     bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
@@ -5339,7 +5347,12 @@ struct Window::PromptGemm {
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wcat, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
+    uint64_t need = 0;   // the bytes of this set
+    std::vector<mtl::Buffer> own;                       // every buffer, in the order make() places them
+    std::vector<std::pair<uint64_t, uint64_t>> heads;   // a small set: {offset in the region, bytes} of each
 };
+
+const std::vector<std::pair<uint64_t, uint64_t>>* Window::prompt_heads() const { return pg_ && !pg_->heads.empty() ? &pg_->heads : nullptr; }
 
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
 
@@ -5368,6 +5381,24 @@ bool Window::prompt_gemm_init(std::string& err) {
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : 1024;
     const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+    const char* eb = std::getenv("STRATA_LAB_PROMPT_BIG");
+    const int big = eb ? std::atoi(eb) / 64 * 64 : 0;
+    if (!stream_ || big <= C) return prompt_gemm_make(C, nullptr, err);
+    const char* em = std::getenv("STRATA_LAB_PROMPT_BIG_MIN");
+    if (!prompt_gemm_make(big, nullptr, err)) return false;
+    PromptGemm* b = pg_;
+    pg_ = nullptr;
+    if (!prompt_gemm_make(C, b, err)) return false;
+    pg_big_ = b;
+    pg_small_ = pg_;
+    pg_big_min_ = em ? std::atoll(em) : 2 * C + 1;
+    std::fprintf(stderr, "strata lab: prompts of %lld new tokens or more read in chunks of %d (%.2f GB borrowed), shorter ones in %d (%.2f GB)\n",
+                 (long long) pg_big_min_, big, pg_big_->need / 1e9, C, pg_small_->need / 1e9);
+    return true;
+}
+
+// over: the bigger set whose buffers this one shares (the head of each)
+bool Window::prompt_gemm_make(int C, const PromptGemm* over, std::string& err) {
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
@@ -5375,9 +5406,12 @@ bool Window::prompt_gemm_init(std::string& err) {
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        p.lib = cc(lib_prompt(kq_down_prelude(f_)));
-        p.lgdn = cc(lib_prompt_gdn());
-        p.lqsa = cc(lib_prompt_qsa());
+        if (over) { p.lib = over->lib; p.lgdn = over->lgdn; p.lqsa = over->lqsa; }
+        else {
+            p.lib = cc(lib_prompt(kq_down_prelude(f_)));
+            p.lgdn = cc(lib_prompt_gdn());
+            p.lqsa = cc(lib_prompt_qsa());
+        }
     }
     p.k4 = ::coop_k4(*cx_);
     p.gdn_fused = gdn_fused_inputs(cx_->device_name());
@@ -5394,13 +5428,21 @@ bool Window::prompt_gemm_init(std::string& err) {
     // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated
     uint64_t need = 0;
     uint8_t* region = nullptr;
-    bool measure = true;
+    bool measure = true, fits = true;
     auto AB = [&](size_t bytes) -> mtl::Buffer {
         const size_t b = (bytes + 16383) / 16384 * 16384;
         if (measure) { need += b; return mtl::Buffer{}; }
+        if (over) {
+            const size_t k = p.own.size();
+            if (k >= over->own.size() || over->own[k].bytes < b) { fits = false; return mtl::Buffer{}; }
+            p.own.push_back(over->own[k]);
+            p.heads.push_back({(uint64_t) ((const uint8_t*) over->own[k].ptr - (const uint8_t*) over->own[0].ptr), (uint64_t) b});
+            return over->own[k];
+        }
         if (region == nullptr) return cx_->alloc(bytes);
         mtl::Buffer r = cx_->wrap(region, b);
         region += b;
+        p.own.push_back(r);
         return r;
     };
     auto F32 = [&](size_t n) { return AB(4 * n); };
@@ -5441,11 +5483,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     };
     make();
     measure = false;
-    if (stream_) {
+    if (stream_ && !over) {
         region = st_->region(need);
         if (region == nullptr) { err = "metal prompt: no arena region for the prompt buffers"; return false; }
     }
+    p.need = need;
     make();
+    if (!fits) { err = "metal prompt: the small set does not fit the big set's buffers"; return false; }
     pg_ = pg.release();
     std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
                          "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
@@ -6379,6 +6423,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
         const int64_t mn = em ? std::atoll(em) : 64;
         if (!(e && std::string(e) == "0") && n >= mn) {
             if (!g_window->prompt_gemm_init(err)) return false;
+            g_window->prompt_pick(n);
             const int C = g_window->prompt_chunk_rows();
             std::vector<int32_t> tk32((size_t) C);
             g_window->prompt_region(true);
