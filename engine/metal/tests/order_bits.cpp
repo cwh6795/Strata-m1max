@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
             put("gr_up_fq8 T" + std::to_string(nt), xp, (size_t) nt * N);
         }
     }
-    const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, strata_metal::geo::prelude());
+    const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, (std::getenv("ORDER_DEF") ? std::string(std::getenv("ORDER_DEF")) + "\n" : std::string()) + strata_metal::geo::prelude());
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
     for (int ty : {ref::Q8_0, ref::Q6_K, ref::IQ4_XS, ref::Q5_K, ref::Q4_K, ref::Q3_K, ref::Q2_0, ref::IQ3_XXS})
         for (int n_in : {2560, 6144}) {
