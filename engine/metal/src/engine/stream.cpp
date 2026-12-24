@@ -1189,7 +1189,7 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
     return region_;
 }
 
-void ExpertStream::hold_region(bool hold) {
+void ExpertStream::hold_region(bool hold, const std::vector<std::pair<uint64_t, uint64_t>>* use) {
     bool wake = false;
     {
         std::unique_lock<std::mutex> g(mu_);
@@ -1201,8 +1201,18 @@ void ExpertStream::hold_region(bool hold) {
             // nothing may be reading into those slots: the queued read-aheads and fills are dropped, the running ones waited for
             drop_queued();   // read-ahead and fill
             done_cv_.wait(g, [&] { return outstanding_ == 0; });
-            if (first_hold) region_saved_.clear();
-            for (int s : region_slots_) {
+            if (first_hold) {
+                region_saved_.clear();
+                region_use_.clear();
+                for (int s : region_slots_) {
+                    const uint8_t* h = host_[(size_t) s];
+                    const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
+                    bool in = use == nullptr;
+                    if (use) for (const auto& [o, n] : *use) if (h < region_ + o + n && h + sz > region_ + o) { in = true; break; }
+                    if (in) region_use_.push_back(s);
+                }
+            }
+            for (int s : region_use_) {
                 Slot& x = slots_[(size_t) s];
                 if (x.layer >= 0) {
                     if (first_hold && !retired_[(size_t) s]) region_saved_.push_back({x.layer, x.e});
@@ -1215,14 +1225,15 @@ void ExpertStream::hold_region(bool hold) {
                 x.state = 3;
             }
             assert(!region_ || region_bytes_ != 0 || region_own_ != 0);
-            if (region_ && region_bytes_) std::memset(region_, 0, (size_t) region_bytes_);
+            if (region_ && region_bytes_ && use) { for (const auto& [o, n] : *use) std::memset(region_ + o, 0, (size_t) n); }
+            else if (region_ && region_bytes_) std::memset(region_, 0, (size_t) region_bytes_);
             if (region_ && region_bytes_ == 0 && region_own_) {   // the own allocation, given back after the last prompt
                 madvise(region_, (size_t) region_own_, MADV_FREE_REUSE);
                 std::memset(region_, 0, (size_t) region_own_);
             }
         } else {
             if (region_ && region_slots_.empty() && region_bytes_ == 0 && region_own_) madvise(region_, (size_t) region_own_, MADV_FREE_REUSABLE);
-            for (int s : region_slots_) {
+            for (int s : region_use_) {
                 slots_[(size_t) s].state = 0;
                 if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
             }

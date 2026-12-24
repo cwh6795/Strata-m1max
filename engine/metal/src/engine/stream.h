@@ -179,7 +179,8 @@ public:
     // a prompt's scratch buffers inside the arena: region() places them (once), hold_region() empties and holds its
     // slots while a prompt runs and gives them back after
     uint8_t* region(uint64_t bytes);
-    void hold_region(bool hold);
+    // use: only these {offset, bytes} parts of the region (nullptr: all of it)
+    void hold_region(bool hold, const std::vector<std::pair<uint64_t, uint64_t>>* use = nullptr);
     void report(FILE* f) const;
     void reset_stats();
     bool save_profile(const std::string& path, bool replace = false);
@@ -221,6 +222,7 @@ private:
     std::vector<int32_t> where_;      // (l * 512 + e) -> slot, -1
     std::vector<mtl::Buffer> chunks_;
     std::vector<int> region_slots_;
+    std::vector<int> region_use_;   // the slots of the running prompt's part of the region
     uint8_t* region_ = nullptr;
     // How many bytes at region_ hold_region(true) must memset - NOT how much was borrowed from the arena (region()
     // and standalone_region() both must set this to region_'s real, full size: this allocation is made once per
