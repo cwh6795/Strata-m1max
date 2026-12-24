@@ -766,7 +766,10 @@ private:
     // lab: STRATA_LAB_PROMPT_BIG=C: prompts of at least STRATA_LAB_PROMPT_BIG_MIN new tokens are read in chunks of C rows, shorter
     // ones in the usual chunks. One set of MTLBuffers serves both: the small set is the head of each of the big set's buffers, and
     // a short prompt borrows only the arena slots under those heads. (A second set over the same pages cost decode ~4 ms/token.)
-    PromptGemm *pg_small_ = nullptr, *pg_big_ = nullptr;
+    // STRATA_LAB_PROMPT_FIT=1: instead of two sizes, a prompt of n <= C new tokens is one chunk of n rows (rounded up to 64) and
+    // borrows only what n rows need; a longer one is read in chunks of C.
+    PromptGemm *pg_small_ = nullptr, *pg_big_ = nullptr, *pg_fit_ = nullptr;
+    bool pg_fit_on_ = false;
     int64_t pg_big_min_ = 0;
     bool prompt_gemm_make(int C, const PromptGemm* over, std::string& err);
     const int32_t* cut_ids_ = nullptr;    // the routed ids the handshake reads (a prompt chunk's; else ids_)
@@ -780,7 +783,7 @@ public:
     int prompt_chunk_rows() const;
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold, prompt_heads()); }
     const std::vector<std::pair<uint64_t, uint64_t>>* prompt_heads() const;
-    void prompt_pick(int64_t n) { if (pg_big_) pg_ = n >= pg_big_min_ ? pg_big_ : pg_small_; }
+    bool prompt_pick(int64_t n, std::string& err);
     bool stream_release() { return st_ ? st_->release() : resident_release(); }
     bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
@@ -5387,6 +5390,14 @@ bool Window::prompt_gemm_init(std::string& err) {
     const char* em = std::getenv("STRATA_LAB_PROMPT_BIG_MIN");
     if (!prompt_gemm_make(big, nullptr, err)) return false;
     PromptGemm* b = pg_;
+    const char* ef = std::getenv("STRATA_LAB_PROMPT_FIT");
+    if (ef && std::string(ef) == "1") {
+        pg_big_ = b;
+        pg_fit_on_ = true;
+        std::fprintf(stderr, "strata lab: prompts of up to %d new tokens read in one chunk of their own length, longer ones in chunks of %d (%.2f GB borrowed)\n",
+                     big, big, pg_big_->need / 1e9);
+        return true;
+    }
     pg_ = nullptr;
     if (!prompt_gemm_make(C, b, err)) return false;
     pg_big_ = b;
@@ -5394,6 +5405,23 @@ bool Window::prompt_gemm_init(std::string& err) {
     pg_big_min_ = em ? std::atoll(em) : 2 * C + 1;
     std::fprintf(stderr, "strata lab: prompts of %lld new tokens or more read in chunks of %d (%.2f GB borrowed), shorter ones in %d (%.2f GB)\n",
                  (long long) pg_big_min_, big, pg_big_->need / 1e9, C, pg_small_->need / 1e9);
+    return true;
+}
+
+// the buffers for a prompt of n new tokens (every earlier chunk has finished on the GPU)
+bool Window::prompt_pick(int64_t n, std::string& err) {
+    if (!pg_big_) return true;
+    if (!pg_fit_on_) { pg_ = n >= pg_big_min_ ? pg_big_ : pg_small_; return true; }
+    pg_ = pg_big_;
+    const int64_t fit = std::max<int64_t>(64, (n + 63) / 64 * 64);
+    if (fit >= pg_big_->MT) return true;
+    if (!pg_fit_ || pg_fit_->MT != (int) fit) {
+        if (!prompt_gemm_make((int) fit, pg_big_, err)) { pg_ = pg_big_; return false; }
+        std::unique_ptr<PromptGemm> made(pg_);
+        if (!pg_fit_) pg_fit_ = new PromptGemm();
+        *pg_fit_ = std::move(*made);   // the same object every time: mtp_src_ may point into it
+    }
+    pg_ = pg_fit_;
     return true;
 }
 
@@ -5491,6 +5519,7 @@ bool Window::prompt_gemm_make(int C, const PromptGemm* over, std::string& err) {
     make();
     if (!fits) { err = "metal prompt: the small set does not fit the big set's buffers"; return false; }
     pg_ = pg.release();
+    if (!pg_fit_on_)
     std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
                          "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
                  need / 1e9, stream_ ? ", in the expert arena while a prompt runs" : "");
@@ -6423,7 +6452,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
         const int64_t mn = em ? std::atoll(em) : 64;
         if (!(e && std::string(e) == "0") && n >= mn) {
             if (!g_window->prompt_gemm_init(err)) return false;
-            g_window->prompt_pick(n);
+            if (!g_window->prompt_pick(n, err)) return false;
             const int C = g_window->prompt_chunk_rows();
             std::vector<int32_t> tk32((size_t) C);
             g_window->prompt_region(true);
