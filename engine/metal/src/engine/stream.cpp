@@ -1143,6 +1143,10 @@ void ExpertStream::finish_layer() {
 // A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
 // (state 3) while a prompt runs (hold_region), and are ordinary slots again for decoding.
 uint8_t* ExpertStream::region(uint64_t bytes) {
+    // lab: with STRATA_LAB_PROMPT_VIEW=1 a chunk that would leave a class short of slots is passed over for the one before it, instead
+    // of giving up on the arena: the buffers' own 5.28 GB on top of a 49 GB arena ran a 64 GB Mac out of memory (IQ4_XS)
+    const char* ev = std::getenv("STRATA_LAB_PROMPT_VIEW");
+    const bool search = ev && std::string(ev) == "1";
     for (int c = (int) chunks_.size() - 1; c >= 0; --c) {
         if (chunks_[(size_t) c].bytes < bytes + (64ull << 20)) continue;
         uint8_t* end = chunks_[(size_t) c].as<uint8_t>() + chunks_[(size_t) c].bytes;
@@ -1160,6 +1164,13 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             for (int s : region_slots_) ++stolen[(size_t) cls_of(s)];
             bool tight = false;
             for (size_t i = 0; i < cls_.size(); ++i) tight = tight || (cls_[i].n > 0 && cls_[i].n - stolen[i] < ne_);
+            if (tight && search && !full_ && extra0_ < 0) {
+                std::fprintf(stderr, "strata lab: arena buffer %d of %zu cannot lend the prompt's buffers (slots left of each class, %d needed:", c,
+                             chunks_.size(), ne_);
+                for (size_t i = 0; i < cls_.size(); ++i) std::fprintf(stderr, " %d of %d", cls_[i].n - stolen[i], cls_[i].n);
+                std::fprintf(stderr, "): trying the one before it\n");
+                continue;
+            }
             tight = tight || full_ || extra0_ >= 0;   // a full arena keeps every expert through a prompt; an elastic one
                                                       // may release the chunk the region would use
             if (tight) return standalone_region(bytes);
