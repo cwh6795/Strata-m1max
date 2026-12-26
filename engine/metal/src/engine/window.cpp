@@ -5456,6 +5456,10 @@ bool Window::prompt_gemm_make(int C, const PromptGemm* over, std::string& err) {
     // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated
     uint64_t need = 0;
     uint8_t* region = nullptr;
+    // lab: STRATA_LAB_PROMPT_VIEW=1: the prompt's buffers are views onto the arena's own MTLBuffer, not MTLBuffers of their own over
+    // the same pages. Those counted the borrowed bytes a second time: past ~53 GB of arena + prompt buffers every token of a decode
+    // took 5-7 ms longer (M1 Max 64 GB, Q4_K_XL 256K)
+    const mtl::Buffer* chunk = nullptr;
     bool measure = true, fits = true;
     auto AB = [&](size_t bytes) -> mtl::Buffer {
         const size_t b = (bytes + 16383) / 16384 * 16384;
@@ -5468,7 +5472,7 @@ bool Window::prompt_gemm_make(int C, const PromptGemm* over, std::string& err) {
             return over->own[k];
         }
         if (region == nullptr) return cx_->alloc(bytes);
-        mtl::Buffer r = cx_->wrap(region, b);
+        mtl::Buffer r = chunk ? view_of(*chunk, (size_t) (region - (const uint8_t*) chunk->ptr), b) : cx_->wrap(region, b);
         region += b;
         p.own.push_back(r);
         return r;
@@ -5514,6 +5518,9 @@ bool Window::prompt_gemm_make(int C, const PromptGemm* over, std::string& err) {
     if (stream_ && !over) {
         region = st_->region(need);
         if (region == nullptr) { err = "metal prompt: no arena region for the prompt buffers"; return false; }
+        const char* ev = std::getenv("STRATA_LAB_PROMPT_VIEW");
+        if (ev && std::string(ev) == "1") chunk = st_->region_chunk();
+        if (chunk) std::fprintf(stderr, "strata lab: the prompt's buffers are views onto the arena's own buffer\n");
     }
     p.need = need;
     make();

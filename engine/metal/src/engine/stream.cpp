@@ -1165,6 +1165,7 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             if (tight) return standalone_region(bytes);
         }
         region_ = lo;
+        region_chunk_ = c;
         region_bytes_ = (uint64_t) (end - lo);
         std::fprintf(stderr, "strata metal stream: %.2f GB of the arena (%zu slots) hold a prompt's buffers while it runs\n",
                      bytes / 1e9, region_slots_.size());
@@ -1191,6 +1192,7 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
     void* m = mmap(nullptr, (size_t) sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (m == MAP_FAILED) return nullptr;
     region_slots_.clear();
+    region_chunk_ = -1;
     region_ = (uint8_t*) m;
     region_bytes_ = 0;   // fresh zero pages; nothing in the arena to empty
     region_own_ = sz;

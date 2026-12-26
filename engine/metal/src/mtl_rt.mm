@@ -1118,11 +1118,13 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
     const auto t_c = std::chrono::steady_clock::now();
 #endif
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
-    if (d.indirect)
-        [enc dispatchThreadgroupsWithIndirectBuffer:B(*d.indirect)
-                               indirectBufferOffset:d.ind_off
+    if (d.indirect) {
+        size_t io;   // lab: the grid may lie in a view (bias) onto a bigger MTLBuffer
+        id<MTLBuffer> ib = BO(*d.indirect, d.ind_off, io);
+        [enc dispatchThreadgroupsWithIndirectBuffer:ib
+                               indirectBufferOffset:io
                               threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
-    else
+    } else
         [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 #if defined(STRATA_DS4_RUNTIME)
@@ -1372,11 +1374,13 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
         }
     }
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
-    if (d.indirect)
-        [enc dispatchThreadgroupsWithIndirectBuffer:B(*d.indirect)
-                               indirectBufferOffset:d.ind_off
+    if (d.indirect) {
+        size_t io;   // lab: the grid may lie in a view (bias) onto a bigger MTLBuffer
+        id<MTLBuffer> ib = BO(*d.indirect, d.ind_off, io);
+        [enc dispatchThreadgroupsWithIndirectBuffer:ib
+                               indirectBufferOffset:io
                               threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
-    else
+    } else
         [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }
